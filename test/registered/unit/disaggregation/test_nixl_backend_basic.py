@@ -35,12 +35,17 @@ from sglang.srt.disaggregation.nixl.transport import (
 from sglang.srt.disaggregation.transport.base import Result, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.nixl_utils import attach_nixl_transport
+from sglang.test.nixl_utils import FakeCompletionMonitor, attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 DONE = Result(Status.DONE)
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+
+def _status_transport(status):
+    """A transport that only reports status(); its waits return at once."""
+    return SimpleNamespace(status=status, wait_completion=lambda *, timeout_s: True)
 
 
 class StagingFakeAgent:
@@ -68,7 +73,7 @@ class StagingFakeAgent:
         self.initialize_xfer_calls.append(args)
         return "handle"
 
-    def transfer(self, handle):
+    def transfer(self, handle, monitor=None):
         self.transfer_calls.append(handle)
         return "DONE"
 
@@ -92,7 +97,9 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
             with self.subTest(src_stride=src_stride, dst_stride=dst_stride):
                 mgr = object.__new__(NixlKVManager)
                 agent = MagicMock()
-                mgr.transport = NixlTransport(agent=agent)
+                mgr.transport = NixlTransport(
+                    agent=agent, completion_monitor=FakeCompletionMonitor
+                )
                 mgr.pp_size = mgr.state_tp_size = 1
                 mgr.is_mla_backend = False
                 mgr._prepared_state_components = frozenset({0})
@@ -314,7 +321,7 @@ class TestNixlTransferWorker(CustomTestCase):
             mgr.update_status(room, KVPoll.Failed)
             return DONE
 
-        mgr.transport = SimpleNamespace(status=status)
+        mgr.transport = _status_transport(status)
         return mgr
 
     def _make_chunk(self, room, prefill_kv_indices, is_last_chunk):
@@ -679,7 +686,7 @@ class TestNixlTransferWorker(CustomTestCase):
             submitted_counts_at_poll.append(len(submitted))
             return DONE
 
-        mgr.transport = SimpleNamespace(status=status)
+        mgr.transport = _status_transport(status)
         chunk = self._make_chunk(room, [1], is_last_chunk=False)
         chunk.num_kv_tokens = 4
 
@@ -1097,7 +1104,7 @@ class TestNixlTransportWrites(CustomTestCase):
         """A registration NIXL rejected must not count as registered: retrying
         it has to call NIXL again rather than return as if it had succeeded."""
         agent = StagingFakeAgent(register_result=[])
-        transport = NixlTransport(agent=agent)
+        transport = NixlTransport(agent=agent, completion_monitor=FakeCompletionMonitor)
         key = NixlBufferKey(BufferKind.STAGING, 0)
         with self.assertRaises(RuntimeError):
             transport.register(key, 0x1000, 64, 0)
@@ -1106,6 +1113,125 @@ class TestNixlTransportWrites(CustomTestCase):
         transport.register(key, 0x1000, 64, 0)
 
         self.assertEqual(len(agent.register_memory_calls), 2)
+
+
+class MonitorFakeAgent:
+    """Records the monitor each transfer is posted to, and the thread that
+    releases it. No transfer ever completes."""
+
+    def __init__(self):
+        self.posts = []  # (xfer, monitor)
+        self.releases = []  # (xfer, thread ident)
+
+    def register_memory(self, addrs, mem_type):
+        return addrs
+
+    def add_remote_agent(self, metadata):
+        return metadata.decode("ascii")
+
+    def get_xfer_descs(self, descs, mem_kind):
+        return descs
+
+    def initialize_xfer(self, op, src, dst, peer_name):
+        return f"xfer{len(self.posts) + 1}"
+
+    def transfer(self, xfer, monitor=None):
+        self.posts.append((xfer, monitor))
+        return "PROC"
+
+    def check_xfer_state(self, xfer):
+        return "PROC"
+
+    def release_xfer_handle(self, xfer):
+        self.releases.append((xfer, threading.get_ident()))
+
+
+class TestNixlCompletionMonitor(CustomTestCase):
+    def _transport(self, agent):
+        """A transport over `agent`, and a call posting one write through it."""
+        transport = NixlTransport(agent=agent, completion_monitor=FakeCompletionMonitor)
+        key = NixlBufferKey(BufferKind.STAGING, 0)
+        transport.register(key, 0x1000, 64, 0)
+        remote = transport.import_registration(
+            agent_name="peer", metadata=b"peer", bases={key: 0x2000}, devices={key: 0}
+        )
+        ranges = np.array([[0, 0, 8]], dtype=np.uint64)
+        return transport, lambda: transport.write(remote, key, key, ranges)
+
+    def test_dropped_handle_is_released_by_the_thread_that_posted_it(self):
+        """A monitor keeps its transfers alive and NIXL has their posting thread
+        release them: a handle dropped on another thread has its transfer released
+        by the posting thread's next call, and a held handle keeps its transfer."""
+        agent = MonitorFakeAgent()
+        transport, write = self._transport(agent)
+        kept = write()
+        dropped = [write()]
+
+        other = threading.Thread(target=dropped.clear)
+        other.start()
+        other.join()
+        self.assertEqual(agent.releases, [])
+
+        self.assertTrue(transport.wait_completion(timeout_s=0))
+        self.assertEqual(agent.releases, [("xfer2", threading.get_ident())])
+
+        del kept
+        write()
+        self.assertEqual([xfer for xfer, _ in agent.releases], ["xfer2", "xfer1"])
+
+    def test_each_thread_posts_to_a_monitor_of_its_own(self):
+        """NIXL monitors are single-threaded: two threads must never attach
+        their posts to the same one, and a thread must keep using its own."""
+        agent = MonitorFakeAgent()
+        transport, write = self._transport(agent)
+        handles = [write()]
+
+        other = threading.Thread(target=lambda: handles.append(write()))
+        other.start()
+        other.join()
+        handles.append(write())
+
+        monitors = [monitor for _, monitor in agent.posts]
+        self.assertIsInstance(monitors[0], FakeCompletionMonitor)
+        self.assertIsNot(monitors[1], monitors[0])
+        self.assertIs(monitors[2], monitors[0])
+
+    def test_failed_wait_leaves_the_handles_unsettled(self):
+        """The settle loop also runs inside the worker's error handling, where an
+        exception ends the worker thread: a wait that NIXL fails must report the
+        handles as not settled instead of raising. A healthy batch waits without
+        a time limit."""
+        agent = MonitorFakeAgent()
+        transport, write = self._transport(agent)
+        mgr = object.__new__(NixlKVManager)
+        mgr.transport = transport
+        handle = write()
+        ((_, monitor),) = agent.posts
+        monitor.wait_error = RuntimeError("poll failed")
+
+        result = mgr._await_handles([handle], failure_seen=False)
+
+        self.assertEqual(result, (False, True))
+        self.assertEqual(monitor.wait_timeouts_ms, [-1])
+
+    def test_settle_deadline_bounds_the_wait(self):
+        """A batch that already failed gives its siblings NIXL_ERR_SETTLE_TIMEOUT_S
+        to settle: the worker must not block on them past that deadline."""
+        agent = MonitorFakeAgent()
+        transport, write = self._transport(agent)
+        mgr = object.__new__(NixlKVManager)
+        mgr.transport = transport
+        handle = write()
+
+        with patch(
+            "sglang.srt.disaggregation.nixl.conn.NIXL_ERR_SETTLE_TIMEOUT_S", 0.05
+        ):
+            result = mgr._await_handles([handle], failure_seen=True)
+
+        self.assertEqual(result, (False, True))
+        ((_, monitor),) = agent.posts
+        self.assertTrue(monitor.wait_timeouts_ms)
+        self.assertTrue(all(0 <= t <= 50 for t in monitor.wait_timeouts_ms))
 
 
 class DlistCaptureAgent:
@@ -1243,7 +1369,7 @@ class ReloadFakeAgent:
             raise RuntimeError("NIXL_ERR_NOT_FOUND")
         return name, generation
 
-    def transfer(self, handle):
+    def transfer(self, handle, monitor=None):
         return "PROC"
 
     def check_xfer_state(self, handle):
@@ -1497,7 +1623,9 @@ class TestNixlUnifiedMemory(CustomTestCase):
             aux_data_ptrs=[0x30000],
             aux_data_lens=[64],
         )
-        mgr.transport = NixlTransport(agent=self.agent)
+        mgr.transport = NixlTransport(
+            agent=self.agent, completion_monitor=FakeCompletionMonitor
+        )
         mgr._local_keys = BufferKeys.for_buffers(
             mgr.kv_args.kv_data_ptrs,
             mgr.kv_args.aux_data_ptrs,

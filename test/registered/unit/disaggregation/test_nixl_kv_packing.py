@@ -11,6 +11,7 @@ from sglang.srt.disaggregation.nixl.packed import (
 )
 from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import FakeCompletionMonitor
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -121,7 +122,7 @@ class _PackAgent:
         self.dst_dlists.append(dst_dlist)
         return handle
 
-    def transfer(self, handle):
+    def transfer(self, handle, monitor=None):
         return next(self._results)
 
 
@@ -133,7 +134,7 @@ def _packer(buffer_bytes, transfer_results, failed_handles=()):
     """A PackedKVSender over a NixlTransport with a fake agent and no GPU: the
     gather is a mock."""
     agent = _PackAgent(transfer_results)
-    transport = NixlTransport(agent=agent)
+    transport = NixlTransport(agent=agent, completion_monitor=FakeCompletionMonitor)
     transport.register(_BUFFER_KEY, 0x1000, buffer_bytes, 0)
     remote = transport.import_registration(
         agent_name="decode-0",

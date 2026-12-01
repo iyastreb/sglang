@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+import collections
+import functools
 import logging
+import math
+import threading
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import weakref
+from typing import (
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import msgspec
 import numpy as np
@@ -111,10 +126,26 @@ class _Layout(msgspec.Struct, frozen=True):
     dlist: Any
 
 
+class _MonitorState(threading.local):
+    """One thread's completion monitor: NIXL has the thread that posts a transfer
+    to a monitor also wait for it and release it."""
+
+    def __init__(self, new_monitor: Callable[[], Any]):
+        self.monitor = new_monitor()
+        # This thread's transfers whose NixlHandle is gone, for it to release;
+        # any thread may append.
+        self.orphans: Deque[Any] = collections.deque()
+
+
 class NixlTransport(Transport):
-    def __init__(self, *, agent: Any):
+    def __init__(self, *, agent: Any, completion_monitor: Callable[[Any], Any]):
         # One agent per KVManager, owned here: close() also drops its peers.
         self._agent = agent
+        # `completion_monitor` is nixl_completion_monitor: a thread posts its
+        # transfers to a monitor of its own and waits on it for them.
+        self._monitor_state = _MonitorState(
+            functools.partial(completion_monitor, agent)
+        )
         # (ptr, length, device) each key is registered with. Keys sharing a
         # region share one engine registration.
         self._registrations: Dict[BufferKey, _Region] = {}
@@ -137,10 +168,16 @@ class NixlTransport(Transport):
         init_timeout_s: float,
     ) -> NixlTransport:
         try:
-            from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
+            from nixl._api import (
+                nixl_agent,
+                nixl_agent_config,
+                nixl_completion_monitor,
+                nixl_thread_sync_t,
+            )
         except ImportError as e:
             raise ImportError(
-                "Please install NIXL by following the instructions at "
+                "Please install a NIXL that provides completion monitors by "
+                "following the instructions at "
                 "https://github.com/ai-dynamo/nixl/blob/main/README.md "
                 "to run SGLang with NixlTransferEngine."
             ) from e
@@ -181,7 +218,7 @@ class NixlTransport(Transport):
                 f"NIXL backend '{backend}' not found. Available: {available_plugins}. "
                 f"Please install the required NIXL plugin or choose from: {available_plugins}"
             )
-        return cls(agent=agent)
+        return cls(agent=agent, completion_monitor=nixl_completion_monitor)
 
     @property
     def agent_name(self) -> str:
@@ -488,18 +525,52 @@ class NixlTransport(Transport):
         return [self._post(xfer)]
 
     def _post(self, xfer: Any) -> NixlHandle:
+        monitor_state = self._monitor_state
+        self._release_orphans(monitor_state)
         # The NIXL Python API raises on a failed post rather than returning "ERR".
         try:
-            state = self._agent.transfer(xfer)
+            state = self._agent.transfer(xfer, monitor=monitor_state.monitor)
         except Exception as e:
             reason, error = f"NIXL rejected the post: {e}", e
         else:
             if state != "ERR":
-                return NixlHandle(xfer=xfer)
+                handle = NixlHandle(xfer=xfer)
+                # The monitor keeps the transfer alive, so dropping the handle
+                # does not release it: hand it back to this thread instead.
+                weakref.finalize(
+                    handle, monitor_state.orphans.append, xfer
+                ).atexit = False
+                return handle
             reason, error = "NIXL rejected the post", None
         return NixlHandle(
             xfer=xfer, result=Result(Status.FAILED, reason=reason), error=error
         )
+
+    def _release_orphans(self, monitor_state: _MonitorState) -> None:
+        while monitor_state.orphans:
+            xfer = monitor_state.orphans.popleft()
+            try:
+                self._agent.release_xfer_handle(xfer)
+            except Exception as e:
+                # NIXL does not release a transfer still in flight; its monitor
+                # keeps it until a wait returns it.
+                logger.warning(f"NIXL could not release a transfer: {e}")
+
+    def wait_completion(self, *, timeout_s: Optional[float]) -> bool:
+        """Block the calling thread until a transfer it posted completes, and for
+        `timeout_s` at most when given; the caller then reads status().
+
+        False when NIXL could not wait, which leaves the state of the thread's
+        transfers unknown."""
+        monitor_state = self._monitor_state
+        self._release_orphans(monitor_state)
+        timeout_ms = -1 if timeout_s is None else max(0, math.ceil(timeout_s * 1000))
+        try:
+            monitor_state.monitor.wait_any(timeout_ms=timeout_ms)
+        except Exception as e:
+            logger.warning(f"NIXL completion wait failed: {e}")
+            return False
+        return True
 
     def status(self, handle: NixlHandle) -> Result:
         if handle.result is not None:

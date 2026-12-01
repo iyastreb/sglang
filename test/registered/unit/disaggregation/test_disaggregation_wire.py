@@ -1622,7 +1622,7 @@ class _MemcpyNixlAgent:
     def initialize_xfer(self, op, src_descs, dst_descs, peer_name, notif=b""):
         return src_descs, dst_descs
 
-    def transfer(self, handle):
+    def transfer(self, handle, monitor=None):
         for (src, length, _), (dst, dst_length, _) in zip(*handle):
             assert length == dst_length
             src, dst, length = int(src), int(dst), int(length)

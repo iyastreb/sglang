@@ -313,7 +313,6 @@ def _require_posted(
 # notices their peer is gone, which for UCX means waiting out peer keepalive.
 # This worker serves other rooms, so bound that wait.
 NIXL_ERR_SETTLE_TIMEOUT_S = 5.0
-NIXL_ERR_SETTLE_POLL_S = 0.001
 
 
 def _resolve_ucx_device_list(ib_device: str, gpu_id: int) -> Optional[str]:
@@ -1207,12 +1206,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _await_handles(
         self, handles: List[NixlHandle], *, failure_seen: bool
     ) -> Tuple[bool, bool]:
-        """Poll until every handle settled. Returns ``(settled, any_failed)``.
+        """Wait until every handle settled. Returns ``(settled, any_failed)``.
 
         The wait is unbounded while every handle is still healthy, and bounded
         to NIXL_ERR_SETTLE_TIMEOUT_S for a batch that raised before the barrier
         ran (``failure_seen``). A FAILED handle counts as running, since it does
         not prove the write into the decode's pages is over.
+
+        Blocks on the calling thread's NIXL completion monitor, so the thread
+        must be the one that posted the handles.
         """
         deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
         while True:
@@ -1226,15 +1228,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     all_settled = False
             if all_settled:
                 return True, failure_seen
-            if deadline is None:
-                time.sleep(0)
-                continue
-            # This room is already lost, so trade its notification for the
-            # worker's other rooms: back off, and give up waiting for the
-            # siblings once the deadline passes.
-            if time.time() >= deadline:
+            timeout_s = None
+            if deadline is not None:
+                # This room is already lost, so trade its notification for the
+                # worker's other rooms: give up waiting for the siblings once
+                # the deadline passes.
+                timeout_s = deadline - time.time()
+                if timeout_s <= 0:
+                    return False, True
+            if not self.transport.wait_completion(timeout_s=timeout_s):
+                # Raising would end the worker thread when settling a failed room.
                 return False, True
-            time.sleep(NIXL_ERR_SETTLE_POLL_S)
 
     def _remote(self, peer_name: str) -> Optional[NixlRemoteBuffers]:
         """The peer's imported buffers; "" names this side's own buffers."""

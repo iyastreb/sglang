@@ -223,7 +223,7 @@ class TestNixlAbortNotification(
         self._prepare_worker(manager, num_peers=2)
         posts = iter(("PROC", nixl_conn._NIXL_TRANSPORT_ERRORS[0]("NIXL_ERR_BACKEND")))
 
-        def post(handle):
+        def post(handle, monitor=None):
             result = next(posts)
             if isinstance(result, Exception):
                 self._dispatch_abort(manager)

@@ -1,6 +1,24 @@
+import time
+
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys, BufferKind, NixlBufferKey
 from sglang.srt.disaggregation.nixl.conn import PeerBuffers
 from sglang.srt.disaggregation.nixl.transport import NixlTransport, Registration
+
+
+class FakeCompletionMonitor:
+    """Stands in for nixl_completion_monitor. No transfer ever completes, so a
+    wait lasts for its time limit, or returns at once without one."""
+
+    def __init__(self, agent):
+        self.wait_timeouts_ms = []
+        self.wait_error = None
+
+    def wait_any(self, timeout_ms=-1):
+        self.wait_timeouts_ms.append(timeout_ms)
+        if self.wait_error is not None:
+            raise self.wait_error
+        time.sleep(max(timeout_ms, 0) / 1000)
+        return []
 
 
 def _device(key: NixlBufferKey, gpu_id: int) -> int:
@@ -24,7 +42,7 @@ def attach_nixl_transport(
     """Give `manager` a real NixlTransport over `agent`: this side's buffers
     registered, and every agent name in `peers` importing the peer's buffers.
     Aux buffers are host memory; the others sit on the given GPU."""
-    transport = NixlTransport(agent=agent)
+    transport = NixlTransport(agent=agent, completion_monitor=FakeCompletionMonitor)
     local = (list(kv), list(aux), [list(s) for s in state])
     local_keys = BufferKeys.for_buffers(*local)
     transport.register_all(
